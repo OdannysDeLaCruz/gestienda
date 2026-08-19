@@ -1,0 +1,368 @@
+// Gestienda — schema de base de datos (Fase 1: fundación)
+//
+// Convenciones:
+// - IDs: cuid() en todos los modelos.
+// - "createdById" / "createdAt" en las entidades de dominio para trazabilidad
+//   de quién creó qué y cuándo (requerido por el plan de producto).
+// - Dinero: Decimal(12, 2).
+// - Nombres de modelo/campo en el cliente de Prisma (y por lo tanto en TODO
+//   el código TypeScript) se mantienen en PascalCase/camelCase — eso NO
+//   cambia. Lo que cambia es el nombre físico en Postgres: cada modelo tiene
+//   `@@map("snake_case")` y cada campo compuesto tiene `@map("snake_case")`,
+//   así la base de datos queda en snake_case (tablas y columnas) sin tocar
+//   ni una sola Server Action ni componente — `@map`/`@@map` es invisible
+//   para el cliente de Prisma generado, solo afecta el SQL real.
+// - Los VALORES de los enums (SUPERADMIN, ABIERTA, EFECTIVO, etc.) se dejan
+//   en mayúsculas tal cual, sin @map — es la convención estándar para
+//   valores de enum (se leen como constantes, no como identificadores de
+//   columna/tabla), independiente del snake_case del resto del esquema. El
+//   nombre del TIPO enum de Postgres sí se mapea a snake_case (`@@map`).
+//
+// Auth.js v5 (NextAuth) + @auth/prisma-adapter requieren los modelos
+// User / Account / Session / VerificationToken con esta forma exacta de
+// nombres de CAMPO en el cliente (aunque la sesión use estrategia "jwt" y
+// por tanto la tabla Session no se use activamente para leer sesiones, el
+// adapter la necesita presente para no fallar en tiempo de ejecución). Los
+// nombres físicos de tabla/columna (vía @@map/@map) sí se pueden cambiar
+// libremente, el adapter solo usa el Prisma Client (campos camelCase), nunca
+// SQL crudo.
+
+// NOTA (Prisma 7, distinto de lo que dice el plan original): el generator
+// clásico `prisma-client-js` fue reemplazado por `prisma-client` y ya no
+// acepta `datasource.url` en este archivo — la URL de conexión ahora vive en
+// `prisma.config.ts` (raíz del repo) y el runtime requiere un driver adapter
+// (`@prisma/adapter-pg`) en vez de leer `DATABASE_URL` directamente. Ver
+// `lib/prisma.ts` y `prisma.config.ts`.
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------------------
+// Auth.js
+// ---------------------------------------------------------------------------
+
+enum PlatformRole {
+  SUPERADMIN
+
+  @@map("platform_role")
+}
+
+model User {
+  id            String    @id @default(cuid())
+  name          String?
+  email         String?   @unique
+  emailVerified DateTime? @map("email_verified")
+  image         String?
+
+  /// Distingue al superadmin de la plataforma. null = tendero normal (solo Google).
+  platformRole PlatformRole? @map("platform_role")
+  /// Solo se usa para el login Credentials de superadmins. Los tenderos no tienen password.
+  passwordHash String?       @map("password_hash")
+
+  accounts Account[]
+  sessions Session[]
+
+  // Trazabilidad: qué creó este usuario.
+  createdTiendas        Tienda[]        @relation("TiendaCreatedBy")
+  createdTiendaTenderos TiendaTendero[] @relation("TiendaTenderoCreatedBy")
+  tiendaTenderos        TiendaTendero[] @relation("TiendaTenderoUser")
+  createdProductos      Producto[]      @relation("ProductoCreatedBy")
+  createdClientes       Cliente[]       @relation("ClienteCreatedBy")
+  createdCuentasFiado   CuentaFiado[]   @relation("CuentaFiadoCreatedBy")
+  pagosRegistrados      Pago[]          @relation("PagoRegistradoBy")
+  notificacionesHechas  Notificacion[]  @relation("NotificacionGeneradaBy")
+
+  @@map("user")
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String  @map("user_id")
+  type              String
+  provider          String
+  providerAccountId String  @map("provider_account_id")
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@map("account")
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique @map("session_token")
+  userId       String   @map("user_id")
+  expires      DateTime
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("session")
+}
+
+model VerificationToken {
+  identifier String
+  token      String
+  expires    DateTime
+
+  @@unique([identifier, token])
+  @@map("verification_token")
+}
+
+// ---------------------------------------------------------------------------
+// Tiendas / tenderos
+// ---------------------------------------------------------------------------
+//
+// Sin concepto de "Organización": el superadmin crea cada Tienda directo, y
+// es el único que puede invitar tenderos a ella (no hay auto-registro ni un
+// rol "dueño" — todos los tenderos de una tienda tienen los mismos permisos
+// sobre esa tienda: crear clientes, abrir/cerrar cuentas de fiado, registrar
+// pagos, generar notificaciones).
+
+enum TiendaTenderoStatus {
+  INVITED
+  ACTIVE
+
+  @@map("tienda_tendero_status")
+}
+
+model Tienda {
+  id   String @id @default(cuid())
+  name String
+
+  createdById String?  @map("created_by_id")
+  createdBy   User?    @relation("TiendaCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  tenderos        TiendaTendero[]
+  clientes        Cliente[]
+  tiendaProductos TiendaProducto[]
+  cuentasFiado    CuentaFiado[]
+
+  @@map("tienda")
+}
+
+/// Vincula un User (tendero) a una Tienda. `email` ancla la invitación antes
+/// del primer login Google del tendero (status INVITED, userId null). El
+/// callback `signIn` de Auth.js activa la invitación (userId + status ACTIVE)
+/// cuando esa persona entra por primera vez con ese mismo correo. Solo el
+/// superadmin crea estas invitaciones (`createdById` siempre apunta a un
+/// User con `platformRole: SUPERADMIN`, reforzado en la Server Action, no en
+/// el schema).
+model TiendaTendero {
+  id       String @id @default(cuid())
+  tiendaId String @map("tienda_id")
+  tienda   Tienda @relation(fields: [tiendaId], references: [id], onDelete: Cascade)
+
+  userId String? @map("user_id")
+  user   User?   @relation("TiendaTenderoUser", fields: [userId], references: [id], onDelete: SetNull)
+
+  email  String
+  status TiendaTenderoStatus @default(INVITED)
+
+  createdById String?  @map("created_by_id")
+  createdBy   User?    @relation("TiendaTenderoCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  // Evita invitar dos veces el mismo correo a la misma tienda.
+  @@unique([tiendaId, email])
+  // Evita que un mismo usuario ya activado tenga dos filas en la misma tienda.
+  @@unique([tiendaId, userId])
+  @@map("tienda_tendero")
+}
+
+// ---------------------------------------------------------------------------
+// Catálogo de productos (global a la plataforma)
+// ---------------------------------------------------------------------------
+
+model Producto {
+  id     String @id @default(cuid())
+  nombre String
+
+  createdById String?  @map("created_by_id")
+  createdBy   User?    @relation("ProductoCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  tiendaProductos  TiendaProducto[]
+  cuentaFiadoItems CuentaFiadoItem[]
+
+  @@map("producto")
+}
+
+/// Precio opcional que una tienda le pone a un producto global.
+model TiendaProducto {
+  id         String   @id @default(cuid())
+  tiendaId   String   @map("tienda_id")
+  tienda     Tienda   @relation(fields: [tiendaId], references: [id], onDelete: Cascade)
+  productoId String   @map("producto_id")
+  producto   Producto @relation(fields: [productoId], references: [id], onDelete: Cascade)
+
+  precio Decimal? @db.Decimal(12, 2)
+
+  @@unique([tiendaId, productoId])
+  @@map("tienda_producto")
+}
+
+// ---------------------------------------------------------------------------
+// Clientes y cuentas de fiado
+// ---------------------------------------------------------------------------
+
+model Cliente {
+  id       String @id @default(cuid())
+  tiendaId String @map("tienda_id")
+  tienda   Tienda @relation(fields: [tiendaId], references: [id], onDelete: Cascade)
+
+  nombre   String
+  telefono String?
+
+  createdById String?  @map("created_by_id")
+  createdBy   User?    @relation("ClienteCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  cuentasFiado CuentaFiado[]
+
+  @@map("cliente")
+}
+
+enum CuentaEstado {
+  ABIERTA
+  CERRADA
+
+  @@map("cuenta_estado")
+}
+
+enum CuentaModo {
+  ITEMS
+  TOTAL
+
+  @@map("cuenta_modo")
+}
+
+// REGLA DE NEGOCIO — "no se puede abrir una cuenta nueva si el cliente ya
+// tiene una abierta": Prisma no soporta índices únicos parciales en su DSL.
+// Se refuerza en dos capas:
+//   1. La Server Action `crearCuentaFiado` valida en una transacción que no
+//      exista ya una CuentaFiado ABIERTA para ese clienteId.
+//   2. Backstop real en la base de datos: un índice único parcial creado a
+//      mano en SQL, que vive en `prisma/migrations/<timestamp>_init/migration.sql`
+//      (al final del archivo, después del DDL generado por Prisma). Usa los
+//      nombres FÍSICOS (snake_case, vía @@map/@map de abajo), no los nombres
+//      de campo del cliente Prisma:
+//
+//        CREATE UNIQUE INDEX "cuenta_fiado_cliente_id_abierta_unique"
+//          ON "cuenta_fiado" ("cliente_id") WHERE "estado" = 'ABIERTA';
+//
+//      Ese índice NO existe en este DSL porque Prisma no lo soporta. NO
+//      regenerar esa migración con `prisma migrate dev` / `prisma migrate reset`
+//      sin volver a agregar manualmente ese bloque SQL al final, o la regla
+//      de negocio quedará sin backstop en la base de datos.
+model CuentaFiado {
+  id        String  @id @default(cuid())
+  clienteId String  @map("cliente_id")
+  cliente   Cliente @relation(fields: [clienteId], references: [id], onDelete: Cascade)
+  tiendaId  String  @map("tienda_id")
+  tienda    Tienda  @relation(fields: [tiendaId], references: [id], onDelete: Cascade)
+
+  estado CuentaEstado @default(ABIERTA)
+  modo   CuentaModo
+
+  total       Decimal @default(0) @db.Decimal(12, 2)
+  totalPagado Decimal @default(0) @map("total_pagado") @db.Decimal(12, 2)
+
+  createdById String?   @map("created_by_id")
+  createdBy   User?     @relation("CuentaFiadoCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  createdAt   DateTime  @default(now()) @map("created_at")
+  cerradaAt   DateTime? @map("cerrada_at")
+
+  items          CuentaFiadoItem[]
+  pagos          Pago[]
+  notificaciones Notificacion[]
+
+  @@index([clienteId])
+  @@index([tiendaId])
+  @@map("cuenta_fiado")
+}
+
+/// Solo se usan filas de este modelo cuando CuentaFiado.modo = ITEMS.
+/// `productoId` es opcional: si es null, es un item libre/ad-hoc (nombre y
+/// precio escritos a mano). `nombre`/`precio` son siempre un snapshot al
+/// momento de agregar el item, aunque venga del catálogo (para no verse
+/// afectado si el precio del catálogo cambia después).
+model CuentaFiadoItem {
+  id            String      @id @default(cuid())
+  cuentaFiadoId String      @map("cuenta_fiado_id")
+  cuentaFiado   CuentaFiado @relation(fields: [cuentaFiadoId], references: [id], onDelete: Cascade)
+
+  productoId String?   @map("producto_id")
+  producto   Producto? @relation(fields: [productoId], references: [id], onDelete: SetNull)
+
+  nombre   String
+  precio   Decimal @db.Decimal(12, 2)
+  cantidad Int     @default(1)
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("cuenta_fiado_item")
+}
+
+enum MetodoPago {
+  EFECTIVO
+  NEQUI
+  TRANSFERENCIA
+  OTRO
+
+  @@map("metodo_pago")
+}
+
+/// Abono a una CuentaFiado. `metodo` es solo informativo (no valida nada).
+model Pago {
+  id            String      @id @default(cuid())
+  cuentaFiadoId String      @map("cuenta_fiado_id")
+  cuentaFiado   CuentaFiado @relation(fields: [cuentaFiadoId], references: [id], onDelete: Cascade)
+
+  monto  Decimal    @db.Decimal(12, 2)
+  fecha  DateTime   @default(now())
+  metodo MetodoPago
+
+  registradoById String?  @map("registrado_by_id")
+  registradoBy   User?    @relation("PagoRegistradoBy", fields: [registradoById], references: [id], onDelete: SetNull)
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  @@map("pago")
+}
+
+enum NotificacionTipo {
+  RECORDATORIO
+  COMPROBANTE
+
+  @@map("notificacion_tipo")
+}
+
+/// Trazabilidad de cada recordatorio/comprobante generado. El envío real
+/// ocurre fuera de la app (el tendero lo manda desde su WhatsApp vía wa.me).
+model Notificacion {
+  id            String      @id @default(cuid())
+  cuentaFiadoId String      @map("cuenta_fiado_id")
+  cuentaFiado   CuentaFiado @relation(fields: [cuentaFiadoId], references: [id], onDelete: Cascade)
+
+  tipo     NotificacionTipo
+  mensaje  String           @db.Text
+  telefono String
+
+  generadaById String?  @map("generada_by_id")
+  generadaBy   User?    @relation("NotificacionGeneradaBy", fields: [generadaById], references: [id], onDelete: SetNull)
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  @@map("notificacion")
+}

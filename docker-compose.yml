@@ -1,0 +1,23 @@
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: gestienda-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: gestienda
+      POSTGRES_PASSWORD: gestienda
+      POSTGRES_DB: gestienda
+    ports:
+      # Host 5433 -> contenedor 5432: el puerto 5432 del host ya lo usa otro
+      # proyecto (Postgres corriendo aparte). DATABASE_URL debe usar 5433.
+      - "5433:5432"
+    volumes:
+      - gestienda-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gestienda -d gestienda"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  gestienda-db-data:
